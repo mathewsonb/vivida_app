@@ -5,7 +5,6 @@ Uses HTTP-first / JSON-LD / Popmenu extraction with lazy cross-platform browser 
 (including embedded Popmenu iframes), concurrent HTTP detail enrichment (workers=8),
 and centralized parse_event_dates normalization.
 """
-
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
@@ -29,6 +28,7 @@ from vivida_etl import (
     parse_event_dates,
     virtual_display,
 )
+from vivida_etl.vivida_etl_helpers import is_waf_or_bot_blocked
 
 logging.basicConfig(
     level=logging.INFO,
@@ -152,7 +152,8 @@ def extract_popmenu_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
         "div", class_=re.compile(r"pm-calendar-event-card-wrapper|pm-event-card|event-card", re.I)
     )
     if not event_items:
-        anchors = work_soup.find_all("a", href=re.compile(r"/events/[^/?#]+", re.I))
+        anchors = work_soup.find_all(
+            "a", href=re.compile(r"/events/[^/?#]+", re.I))
         seen_parents = set()
         for a in anchors:
             parent = a.find_parent(["div", "article", "li"]) or a
@@ -178,12 +179,15 @@ def extract_popmenu_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
             continue
 
         external_url = (
-            resolve_url(anchor.get("href")) if anchor and anchor.get("href") else TARGET_URL
+            resolve_url(anchor.get("href")) if anchor and anchor.get(
+                "href") else TARGET_URL
         )
 
         start_dates: List[str] = []
-        month_tag = event.find(["span", "div"], class_=re.compile(r"month", re.I))
-        day_tag = event.find(["span", "div"], class_=re.compile(r"date|day", re.I))
+        month_tag = event.find(
+            ["span", "div"], class_=re.compile(r"month", re.I))
+        day_tag = event.find(
+            ["span", "div"], class_=re.compile(r"date|day", re.I))
         if month_tag and day_tag:
             month_str = normalize_ws(month_tag.get_text(" ", strip=True))
             day_str = normalize_ws(day_tag.get_text(" ", strip=True))
@@ -193,14 +197,16 @@ def extract_popmenu_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
                 ["time", "div", "span"], class_=re.compile(r"date|time|when", re.I)
             )
             if time_el:
-                raw_dt = time_el.get("datetime") or time_el.get_text(" ", strip=True)
+                raw_dt = time_el.get(
+                    "datetime") or time_el.get_text(" ", strip=True)
                 start_dates = parse_event_dates(normalize_ws(raw_dt))
 
         desc_div = event.find(
             ["div", "p", "span"], class_=re.compile(r"description|content|summary", re.I)
         )
         card_desc = (
-            normalize_ws(desc_div.get_text(" ", strip=True)) if desc_div else None
+            normalize_ws(desc_div.get_text(" ", strip=True)
+                         ) if desc_div else None
         )
 
         img_tag = event.find("img")
@@ -256,7 +262,8 @@ def enrich_detail_via_http(
                 ["time", "span", "div"], class_=re.compile(r"date|when", re.I)
             )
             if date_el:
-                raw_dt = date_el.get("datetime") or date_el.get_text(" ", strip=True)
+                raw_dt = date_el.get(
+                    "datetime") or date_el.get_text(" ", strip=True)
                 item["start_time"] = parse_event_dates(normalize_ws(raw_dt))
 
         t_btn = main_el.find(
@@ -331,40 +338,36 @@ def scraper() -> pd.DataFrame:
         try:
             resp = session.get(TARGET_URL, timeout=15)
             resp.raise_for_status()
-            soup_http = BeautifulSoup(clean_html_source(resp.text), "html.parser")
-            staged_items = extract_events_from_soup(soup_http)
-            if staged_items:
-                logger.info(
-                    f"[HTTP FAST-PATH] Extracted {len(staged_items)} Doyle's event items via HTTP."
-                )
+            if not is_waf_or_bot_blocked(resp.text):
+                soup_http = BeautifulSoup(
+                    clean_html_source(resp.text), "html.parser")
+                staged_items = extract_events_from_soup(soup_http)
+                if staged_items:
+                    logger.info(
+                        f"[HTTP FAST-PATH] Extracted {len(staged_items)} Doyle's event items via HTTP."
+                    )
         except Exception as http_err:
             logger.warning(
                 f"[HTTP LISTING] Failed ({http_err}); falling back to browser hydration..."
             )
 
-        # 2. Cross-platform headed browser hydration fallback (including iframes)
+        # 2. Cross-platform browser hydration fallback (including iframes)
         if not staged_items:
             driver = None
             try:
                 from selenium.webdriver.common.by import By
-                from selenium.webdriver.support import expected_conditions as EC
-                from selenium.webdriver.support.ui import WebDriverWait
 
-                with virtual_display(size=(1920, 1080)):
-                    driver = create_stealth_driver(headless=False)
+                with virtual_display(size=(1920, 1080)) as disp:
+                    driver = create_stealth_driver(headless=(disp is None))
                     driver.get(TARGET_URL)
-                    try:
-                        WebDriverWait(driver, 12).until(
-                            EC.presence_of_element_located(
-                                (
-                                    By.CSS_SELECTOR,
-                                    ".pm-calendar-event-card-wrapper, a[href*='/events/'], iframe",
-                                )
-                            )
-                        )
-                    except Exception:
-                        pass
                     time.sleep(3)
+
+                    if is_waf_or_bot_blocked(driver.page_source, driver.title):
+                        logger.warning(
+                            f"[WAF/BLOCK SKIP] Blocked on {TARGET_URL} (title='{normalize_ws(driver.title)}'). Skipping browser hydration; run locally."
+                        )
+                        return pd.DataFrame()
+
                     driver.execute_script(
                         "window.scrollTo(0, document.body.scrollHeight / 2);"
                     )
@@ -386,9 +389,11 @@ def scraper() -> pd.DataFrame:
                                 driver.switch_to.frame(frame)
                                 time.sleep(1.5)
                                 frame_soup = BeautifulSoup(
-                                    clean_html_source(driver.page_source), "html.parser"
+                                    clean_html_source(
+                                        driver.page_source), "html.parser"
                                 )
-                                frame_items = extract_events_from_soup(frame_soup)
+                                frame_items = extract_events_from_soup(
+                                    frame_soup)
                                 driver.switch_to.default_content()
                                 if frame_items:
                                     logger.info(
@@ -406,7 +411,8 @@ def scraper() -> pd.DataFrame:
                         f"[CHROME HYDRATION] Extracted {len(staged_items)} Doyle's event items."
                     )
             except Exception as e:
-                logger.error(f"[FATAL ERROR] Chrome hydration failed: {e}", exc_info=True)
+                logger.error(
+                    f"[FATAL ERROR] Chrome hydration failed: {e}", exc_info=True)
             finally:
                 if driver:
                     try:
@@ -415,7 +421,8 @@ def scraper() -> pd.DataFrame:
                         pass
 
         if not staged_items:
-            logger.warning("[PARSER WARNING] No Doyle's Public House events found.")
+            logger.warning(
+                "[PARSER WARNING] No Doyle's Public House events found.")
             return pd.DataFrame()
 
         # 3. Concurrent HTTP detail enrichment for unique detail URLs

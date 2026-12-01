@@ -5,7 +5,6 @@ Handles VenuePilot SPA calendar (including iframe & Shadow DOM VenuePilot widget
 alternate calendar routes (/events, /calendar), JSON-LD fallback,
 and centralized parse_event_dates normalization.
 """
-
 import json
 import logging
 import re
@@ -24,6 +23,7 @@ from vivida_etl import (
     parse_event_dates,
     virtual_display,
 )
+from vivida_etl.vivida_etl_helpers import is_waf_or_bot_blocked
 
 logging.basicConfig(
     level=logging.INFO,
@@ -148,7 +148,8 @@ def parse_vp_cards_from_html(html: str) -> List[Dict[str, Any]]:
             ["div", "h2", "h3", "h4", "span"], class_=re.compile(r"vp-event-name", re.I)
         )
         title = (
-            normalize_ws(title_div.get_text(" ", strip=True)) if title_div else ""
+            normalize_ws(title_div.get_text(
+                " ", strip=True)) if title_div else ""
         )
         if not title:
             continue
@@ -166,7 +167,8 @@ def parse_vp_cards_from_html(html: str) -> List[Dict[str, Any]]:
             ["div", "p", "span"], class_=re.compile(r"vp-details", re.I)
         )
         card_desc = (
-            normalize_ws(desc_div.get_text(" ", strip=True)) if desc_div else None
+            normalize_ws(desc_div.get_text(" ", strip=True)
+                         ) if desc_div else None
         )
 
         link_anchor = (
@@ -282,7 +284,8 @@ def collect_dom_events_across_frames(driver) -> List[Dict[str, Any]]:
     top_soup = BeautifulSoup(top_html, "html.parser")
     jsonld_items = extract_jsonld_events(top_soup)
     if jsonld_items:
-        logger.info(f"[JSON-LD MATCH] Extracted {len(jsonld_items)} events from JSON-LD.")
+        logger.info(
+            f"[JSON-LD MATCH] Extracted {len(jsonld_items)} events from JSON-LD.")
         return jsonld_items
 
     return []
@@ -330,12 +333,20 @@ def scraper() -> pd.DataFrame:
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.support.ui import WebDriverWait
 
-        with virtual_display(size=(1920, 1080)):
-            driver = create_stealth_driver(headless=False)
+        with virtual_display(size=(1920, 1080)) as disp:
+            driver = create_stealth_driver(headless=(disp is None))
 
             for url in TARGET_URLS:
                 logger.info(f"[SELENIUM NAV] Rendering calendar route: {url}")
                 driver.get(url)
+                time.sleep(2)
+
+                if is_waf_or_bot_blocked(driver.page_source, driver.title):
+                    logger.warning(
+                        f"[WAF/BLOCK SKIP] Blocked on {url} (title='{normalize_ws(driver.title)}'). Skipping remaining routes; run locally."
+                    )
+                    return pd.DataFrame()
+
                 try:
                     WebDriverWait(driver, 12).until(
                         EC.presence_of_element_located(

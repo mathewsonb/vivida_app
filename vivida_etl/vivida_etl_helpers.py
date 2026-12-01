@@ -2,6 +2,7 @@
 vivida_etl_helpers.py
 Consolidated ETL pipeline helpers aligned with Supabase schema & cross-platform execution.
 """
+from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 import glob
@@ -22,6 +23,24 @@ import requests
 from selenium.webdriver.chrome.options import Options
 
 LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+
+_WAF_TITLE_MARKERS = (
+    "just a moment",
+    "attention required",
+    "checking your browser",
+    "access denied",
+    "error 403",
+    "403 forbidden",
+)
+
+_WAF_HTML_MARKERS = (
+    "cf-browser-verification",
+    "cf_chl_opt",
+    "challenges.cloudflare.com",
+    "attention required! | cloudflare",
+    "sorry, you have been blocked",
+    "enable cookies and reload the page",
+)
 
 # --- 1. HEADLESS & STEALTH CHROME CONFIGURATION ---
 
@@ -63,7 +82,8 @@ def _candidate_chrome_binaries() -> List[str]:
         for root in env_roots:
             if not root:
                 continue
-            win_chrome = os.path.join(root, "Google", "Chrome", "Application", "chrome.exe")
+            win_chrome = os.path.join(
+                root, "Google", "Chrome", "Application", "chrome.exe")
             if os.path.isfile(win_chrome) and win_chrome not in candidates:
                 candidates.append(win_chrome)
 
@@ -86,7 +106,8 @@ def _candidate_chrome_binaries() -> List[str]:
     else:
         home_dir = os.path.expanduser("~")
         linux_cached = sorted(
-            glob.glob(os.path.join(home_dir, ".cache", "selenium", "chrome", "linux64", "*", "chrome"))
+            glob.glob(os.path.join(home_dir, ".cache", "selenium",
+                      "chrome", "linux64", "*", "chrome"))
         )
         for path in reversed(linux_cached):
             if os.path.isfile(path) and path not in candidates:
@@ -146,10 +167,12 @@ def _resolve_driver_via_selenium_manager(
         driver_path = res.get("driver_path")
         browser_path = res.get("browser_path")
         resolved_driver = (
-            driver_path if driver_path and os.path.isfile(driver_path) else None
+            driver_path if driver_path and os.path.isfile(
+                driver_path) else None
         )
         resolved_browser = (
-            browser_path if browser_path and os.path.isfile(browser_path) else None
+            browser_path if browser_path and os.path.isfile(
+                browser_path) else None
         )
         return resolved_browser, resolved_driver
     except Exception:
@@ -227,6 +250,28 @@ def _attach_safe_quit(driver) -> None:
     driver.quit = _safe_quit
 
 
+@contextmanager
+def virtual_display(size: Tuple[int, int] = (1920, 1080)):
+    """Context manager for optional virtual display; falls back cleanly to headless on Linux."""
+    display = None
+    if os.name != "nt" and os.environ.get("DISPLAY"):
+        try:
+            from pyvirtualdisplay import Display  # type: ignore
+
+            display = Display(visible=0, size=size)
+            display.start()
+        except Exception:
+            display = None
+    try:
+        yield display
+    finally:
+        if display is not None:
+            try:
+                display.stop()
+            except Exception:
+                pass
+
+
 def create_stealth_driver(headless: bool = False):
     """
     Instantiates an undetected_chromedriver instance pinned to the installed
@@ -236,32 +281,43 @@ def create_stealth_driver(headless: bool = False):
     import undetected_chromedriver as uc
     from selenium.common.exceptions import SessionNotCreatedException
 
+    # In Linux containers (e.g., Codespaces) without an active X display, force headless=True
+    effective_headless = (
+        True
+        if (sys.platform.startswith("linux") and not os.environ.get("DISPLAY"))
+        else headless
+    )
+
     chrome_bin, major_version, cached_driver = _detect_chrome_binary_and_major()
     driver_ext = ".exe" if os.name == "nt" else ""
     uc_cache_dir = os.path.join(
         os.path.expanduser("~"), ".local", "share", "undetected_chromedriver"
     )
 
-    def _build():
+    def _build(use_headless: bool):
         options = uc.ChromeOptions()
-        if headless:
+        if use_headless:
             options.add_argument("--headless=new")
         elif os.name == "nt":
             options.add_argument("--window-position=-32000,-32000")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--window-size=1920,1080")
+        options.add_argument("--no-first-run")
+        options.add_argument("--no-default-browser-check")
         if sys.platform.startswith("linux"):
             options.add_argument("--no-sandbox")
+            options.add_argument("--disable-setuid-sandbox")
             options.add_argument("--disable-gpu")
         if chrome_bin:
             options.binary_location = chrome_bin
 
-        kwargs: dict[str, Any] = {"options": options, "headless": headless}
+        kwargs: dict[str, Any] = {"options": options, "headless": use_headless}
         if major_version is not None:
             kwargs["version_main"] = major_version
         if cached_driver and os.path.isfile(cached_driver):
             os.makedirs(uc_cache_dir, exist_ok=True)
-            ver_tag = str(major_version) if major_version is not None else "auto"
+            ver_tag = str(
+                major_version) if major_version is not None else "auto"
             patched_target = os.path.join(
                 uc_cache_dir, f"chromedriver_{ver_tag}{driver_ext}"
             )
@@ -276,13 +332,36 @@ def create_stealth_driver(headless: bool = False):
         return drv
 
     try:
-        return _build()
+        return _build(effective_headless)
     except SessionNotCreatedException:
         shutil.rmtree(uc_cache_dir, ignore_errors=True)
-        return _build()
+        return _build(True)
 
 
 # --- 2. HTML & SCRAPER HELPERS ---
+
+
+def is_waf_or_bot_blocked(
+    html: Optional[str], title: Optional[str] = None
+) -> bool:
+    """Returns True when page title or HTML indicates a Cloudflare, WAF, or 403 block."""
+    title_norm = re.sub(r"\s+", " ", (title or "")).strip().lower()
+    if any(marker in title_norm for marker in _WAF_TITLE_MARKERS):
+        return True
+
+    if not html:
+        return False
+
+    html_low = html.lower()
+    if any(marker in html_low for marker in _WAF_HTML_MARKERS):
+        return True
+
+    if len(html) < 2000 and re.search(
+        r"\b403\b.*\bforbidden\b|\baccess denied\b", html_low
+    ):
+        return True
+
+    return False
 
 
 def clean_html_source(raw_html: str) -> str:
@@ -396,7 +475,8 @@ def _infer_year(month_str: str, day_str: str, default_year: Optional[int] = None
     if pd.isna(dt):
         return None
     if default_year is None and (now - dt.to_pydatetime()).days > 60:
-        dt = pd.to_datetime(f"{month_str} {day_str}, {yr + 1}", errors="coerce")
+        dt = pd.to_datetime(
+            f"{month_str} {day_str}, {yr + 1}", errors="coerce")
     return dt
 
 
@@ -505,7 +585,8 @@ def parse_event_dates(
         flags=re.IGNORECASE,
     )
     if m:
-        d1, d2 = pd.to_datetime(m.group(1), errors="coerce"), pd.to_datetime(m.group(2), errors="coerce")
+        d1, d2 = pd.to_datetime(m.group(1), errors="coerce"), pd.to_datetime(
+            m.group(2), errors="coerce")
         if pd.notnull(d1) and pd.notnull(d2):
             return sorted(set([d1.strftime("%Y-%m-%d"), d2.strftime("%Y-%m-%d")]))
 
@@ -516,7 +597,8 @@ def parse_event_dates(
         flags=re.IGNORECASE,
     )
     if m:
-        d1, d2 = pd.to_datetime(m.group(1), errors="coerce"), pd.to_datetime(m.group(2), errors="coerce")
+        d1, d2 = pd.to_datetime(m.group(1), errors="coerce"), pd.to_datetime(
+            m.group(2), errors="coerce")
         if pd.notnull(d1) and pd.notnull(d2):
             return sorted(set([d1.strftime("%Y-%m-%d"), d2.strftime("%Y-%m-%d")]))
 
@@ -596,7 +678,8 @@ def parse_event_dates(
     if pd.isna(dt_single):
         m_single = re.search(r"\b([A-Za-z]+)\s+(\d{1,2})\b", text)
         if m_single:
-            dt_single = _infer_year(m_single.group(1), m_single.group(2), default_year)
+            dt_single = _infer_year(m_single.group(
+                1), m_single.group(2), default_year)
 
     if dt_single is not None and pd.notnull(dt_single):
         if dt_single.tzinfo is not None:

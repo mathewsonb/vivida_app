@@ -29,6 +29,7 @@ from vivida_etl import (
     parse_event_dates,
     virtual_display,
 )
+from vivida_etl.vivida_etl_helpers import is_waf_or_bot_blocked
 
 logging.basicConfig(
     level=logging.INFO,
@@ -120,11 +121,14 @@ def parse_tribe_date_range(event_el: BeautifulSoup) -> List[str]:
     if not event_el:
         return []
 
-    from_span = event_el.find("span", class_=re.compile(r"tribe-event-date-start", re.I))
-    to_span = event_el.find("span", class_=re.compile(r"tribe-event-date-end", re.I))
+    from_span = event_el.find("span", class_=re.compile(
+        r"tribe-event-date-start", re.I))
+    to_span = event_el.find("span", class_=re.compile(
+        r"tribe-event-date-end", re.I))
 
     if from_span and to_span:
-        dt_start = clean_and_parse_single_date(from_span.get_text(" ", strip=True))
+        dt_start = clean_and_parse_single_date(
+            from_span.get_text(" ", strip=True))
         dt_end = clean_and_parse_single_date(to_span.get_text(" ", strip=True))
         if dt_start:
             start_iso = dt_start.strftime("%Y-%m-%d")
@@ -134,7 +138,8 @@ def parse_tribe_date_range(event_el: BeautifulSoup) -> List[str]:
             return parse_event_dates(start_iso)
 
     if from_span:
-        dt_start = clean_and_parse_single_date(from_span.get_text(" ", strip=True))
+        dt_start = clean_and_parse_single_date(
+            from_span.get_text(" ", strip=True))
         if dt_start:
             return parse_event_dates(dt_start.strftime("%Y-%m-%d"))
 
@@ -145,7 +150,8 @@ def parse_tribe_date_range(event_el: BeautifulSoup) -> List[str]:
         or event_el.find("time")
     )
     if time_tag:
-        datetime_attr = time_tag.get("datetime") or time_tag.get("data-datetime")
+        datetime_attr = time_tag.get(
+            "datetime") or time_tag.get("data-datetime")
         if datetime_attr:
             dt_attr = pd.to_datetime(datetime_attr, errors="coerce")
             if pd.notnull(dt_attr):
@@ -198,13 +204,15 @@ def normalize_tribe_events_payload(
         if not start_times:
             continue
 
-        venue_obj = ev.get("venue") if isinstance(ev.get("venue"), dict) else {}
+        venue_obj = ev.get("venue") if isinstance(
+            ev.get("venue"), dict) else {}
         venue_name = strip_html_text(venue_obj.get("venue")) or DEFAULT_VENUE
 
         addr_parts = [
             strip_html_text(venue_obj.get("address")),
             strip_html_text(venue_obj.get("city")),
-            strip_html_text(venue_obj.get("state") or venue_obj.get("province")),
+            strip_html_text(venue_obj.get("state")
+                            or venue_obj.get("province")),
             strip_html_text(venue_obj.get("zip")),
         ]
         full_addr = ", ".join([p for p in addr_parts if p])
@@ -245,7 +253,8 @@ def fetch_via_tribe_api(
     """
     records: List[Dict[str, Any]] = []
     seen_urls: Set[str] = set()
-    now_str = pd.Timestamp.now(tz="America/Los_Angeles").strftime("%Y-%m-%d 00:00:00")
+    now_str = pd.Timestamp.now(
+        tz="America/Los_Angeles").strftime("%Y-%m-%d 00:00:00")
 
     for page in range(1, max_pages + 1):
         resp = session.get(
@@ -255,7 +264,8 @@ def fetch_via_tribe_api(
         )
         if resp.status_code != 200:
             if page == 1:
-                raise RuntimeError(f"Tribe REST API returned HTTP {resp.status_code}")
+                raise RuntimeError(
+                    f"Tribe REST API returned HTTP {resp.status_code}")
             break
 
         data = resp.json()
@@ -295,7 +305,8 @@ def fetch_tribe_api_in_browser(driver, max_pages: int = 10) -> List[Dict[str, An
     """
     records: List[Dict[str, Any]] = []
     seen_urls: Set[str] = set()
-    now_str = pd.Timestamp.now(tz="America/Los_Angeles").strftime("%Y-%m-%d 00:00:00")
+    now_str = pd.Timestamp.now(
+        tz="America/Los_Angeles").strftime("%Y-%m-%d 00:00:00")
 
     driver.set_script_timeout(20)
     js_fetch = """
@@ -384,7 +395,7 @@ def fetch_detail_via_http(
     try:
         resp = session.get(detail_url, timeout=15)
         resp.raise_for_status()
-        if len(resp.text) < 500:
+        if len(resp.text) < 500 or is_waf_or_bot_blocked(resp.text):
             return item, False
 
         dates, big_desc, ticket_link = parse_detail_html(
@@ -423,12 +434,14 @@ def scraper() -> pd.DataFrame:
                 f"[TRIBE API] Unavailable ({api_err}); falling back to HTML scraping..."
             )
 
-        # 2. Secondary Path: HTTP HTML Listing + Concurrent Detail Fetch (with lazy headed browser fallback)
+        # 2. Secondary Path: HTTP HTML Listing + Concurrent Detail Fetch (with lazy display-aware browser fallback)
         main_html: Optional[str] = None
         try:
             resp = session.get(TARGET_URL, timeout=15)
             resp.raise_for_status()
-            if "tribe-events" in resp.text or "/event/" in resp.text:
+            if not is_waf_or_bot_blocked(resp.text) and (
+                "tribe-events" in resp.text or "/event/" in resp.text
+            ):
                 main_html = resp.text
                 logger.info(
                     "[HTTP FAST-PATH] Loaded Metro Parks Tacoma HTML listing via HTTP."
@@ -440,12 +453,17 @@ def scraper() -> pd.DataFrame:
 
         if not main_html:
             driver = None
-            with virtual_display(size=(1920, 1080)):
+            with virtual_display(size=(1920, 1080)) as disp:
                 try:
-                    driver = create_stealth_driver(headless=False)
+                    driver = create_stealth_driver(headless=(disp is None))
                     driver.get(TARGET_URL)
-                    wait_for_waf_clearance(driver, timeout=25)
-                    time.sleep(2)
+                    wait_for_waf_clearance(driver, timeout=10)
+
+                    if is_waf_or_bot_blocked(driver.page_source, driver.title):
+                        logger.warning(
+                            f"[WAF/BLOCK SKIP] Blocked on {TARGET_URL} (title='{normalize_ws(driver.title)}'). Skipping browser fallback; run locally."
+                        )
+                        return pd.DataFrame()
 
                     # Try same-origin Tribe REST API directly inside the WAF-cleared browser first!
                     browser_api_records = fetch_tribe_api_in_browser(driver)
@@ -475,12 +493,22 @@ def scraper() -> pd.DataFrame:
                             domain=cookie.get("domain"),
                             path=cookie.get("path", "/"),
                         )
+                except Exception as browser_err:
+                    logger.warning(
+                        f"[BROWSER FALLBACK] Failed to load {TARGET_URL}: {browser_err}"
+                    )
                 finally:
                     if driver:
                         try:
                             driver.quit()
                         except Exception:
                             pass
+
+        if not main_html:
+            logger.warning(
+                "[PARSER WARNING] No HTML retrieved for Metro Parks Tacoma."
+            )
+            return pd.DataFrame()
 
         soup = BeautifulSoup(clean_html_source(main_html), "html.parser")
         target_section = (
@@ -515,7 +543,8 @@ def scraper() -> pd.DataFrame:
                     ["h4", "h3", "h2"], class_=re.compile(r"title", re.I)
                 ) or event.find(["h4", "h3", "h2"])
                 card_title = (
-                    normalize_ws(h4_tag.get_text(" ", strip=True)) if h4_tag else ""
+                    normalize_ws(h4_tag.get_text(
+                        " ", strip=True)) if h4_tag else ""
                 )
                 if not card_title:
                     continue
@@ -571,7 +600,8 @@ def scraper() -> pd.DataFrame:
                 )
 
                 img_tag = event.find("img", src=True)
-                image_url = resolve_url(img_tag.get("src")) if img_tag else None
+                image_url = resolve_url(
+                    img_tag.get("src")) if img_tag else None
 
                 t_anchor = event.find(
                     "a", href=re.compile(r"ticket|register|buy", re.IGNORECASE)
@@ -624,9 +654,9 @@ def scraper() -> pd.DataFrame:
 
         if fallback_queue:
             driver = None
-            with virtual_display(size=(1920, 1080)):
+            with virtual_display(size=(1920, 1080)) as disp:
                 try:
-                    driver = create_stealth_driver(headless=False)
+                    driver = create_stealth_driver(headless=(disp is None))
                     for item in fallback_queue:
                         detail_url = item.get("external_url")
                         if detail_url:
@@ -647,6 +677,11 @@ def scraper() -> pd.DataFrame:
                                     f"[FALLBACK WARN] Failed {detail_url}: {fb_err}"
                                 )
                         enriched_items.append(item)
+                except Exception as fb_driver_err:
+                    logger.warning(
+                        f"[FALLBACK WARN] Browser driver unavailable for detail enrichment: {fb_driver_err}"
+                    )
+                    enriched_items.extend(fallback_queue)
                 finally:
                     if driver:
                         try:
