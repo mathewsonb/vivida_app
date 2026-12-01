@@ -7,6 +7,7 @@ and centralized parse_event_dates normalization.
 """
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -334,7 +335,7 @@ def scraper() -> pd.DataFrame:
         from selenium.webdriver.support.ui import WebDriverWait
 
         with virtual_display(size=(1920, 1080)) as disp:
-            driver = create_stealth_driver(headless=(disp is None))
+            driver = create_stealth_driver(headless=(os.name != "nt" and disp is None))
 
             for url in TARGET_URLS:
                 logger.info(f"[SELENIUM NAV] Rendering calendar route: {url}")

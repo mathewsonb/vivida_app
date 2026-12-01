@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import sys
+import os
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
@@ -358,7 +359,7 @@ def scraper() -> pd.DataFrame:
                 from selenium.webdriver.common.by import By
 
                 with virtual_display(size=(1920, 1080)) as disp:
-                    driver = create_stealth_driver(headless=(disp is None))
+                    driver = create_stealth_driver(headless=(os.name != "nt" and disp is None))
                     driver.get(TARGET_URL)
                     time.sleep(3)
 

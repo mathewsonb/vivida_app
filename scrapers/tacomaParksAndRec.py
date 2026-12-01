@@ -9,6 +9,7 @@ and centralized parse_event_dates range normalization.
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -455,7 +456,9 @@ def scraper() -> pd.DataFrame:
             driver = None
             with virtual_display(size=(1920, 1080)) as disp:
                 try:
-                    driver = create_stealth_driver(headless=(disp is None))
+                    driver = create_stealth_driver(
+                        headless=(os.name != "nt" and disp is None)
+                    )
                     driver.get(TARGET_URL)
                     wait_for_waf_clearance(driver, timeout=10)
 
@@ -656,7 +659,9 @@ def scraper() -> pd.DataFrame:
             driver = None
             with virtual_display(size=(1920, 1080)) as disp:
                 try:
-                    driver = create_stealth_driver(headless=(disp is None))
+                    driver = create_stealth_driver(
+                        headless=(os.name != "nt" and disp is None)
+                    )
                     for item in fallback_queue:
                         detail_url = item.get("external_url")
                         if detail_url:
