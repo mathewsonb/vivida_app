@@ -203,6 +203,30 @@ def _detect_chrome_binary_and_major() -> Tuple[Optional[str], Optional[int], Opt
     return chrome_bin, major_version, driver_bin
 
 
+def _attach_safe_quit(driver) -> None:
+    """Prevents duplicate quit() / [WinError 6] handle noise during Windows GC shutdown."""
+    orig_quit = driver.quit
+
+    def _safe_quit():
+        if getattr(driver, "_vivida_closed", False):
+            return
+        driver._vivida_closed = True
+        try:
+            orig_quit()
+        except OSError:
+            pass
+        except Exception:
+            pass
+        finally:
+            try:
+                if getattr(driver, "service", None) is not None:
+                    driver.service.process = None
+            except Exception:
+                pass
+
+    driver.quit = _safe_quit
+
+
 def create_stealth_driver(headless: bool = False):
     """
     Instantiates an undetected_chromedriver instance pinned to the installed
@@ -222,6 +246,8 @@ def create_stealth_driver(headless: bool = False):
         options = uc.ChromeOptions()
         if headless:
             options.add_argument("--headless=new")
+        elif os.name == "nt":
+            options.add_argument("--window-position=-32000,-32000")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--window-size=1920,1080")
         if sys.platform.startswith("linux"):
@@ -230,7 +256,7 @@ def create_stealth_driver(headless: bool = False):
         if chrome_bin:
             options.binary_location = chrome_bin
 
-        kwargs: dict[str, Any] = {"options": options}
+        kwargs: dict[str, Any] = {"options": options, "headless": headless}
         if major_version is not None:
             kwargs["version_main"] = major_version
         if cached_driver and os.path.isfile(cached_driver):
@@ -245,7 +271,9 @@ def create_stealth_driver(headless: bool = False):
                     os.chmod(patched_target, 0o755)
             kwargs["driver_executable_path"] = patched_target
 
-        return uc.Chrome(**kwargs)
+        drv = uc.Chrome(**kwargs)
+        _attach_safe_quit(drv)
+        return drv
 
     try:
         return _build()
@@ -415,9 +443,9 @@ def parse_event_dates(
 ) -> List[str]:
     """
     Universal date parser enforcing Vivida's 3 scheduling rules (outputs flat local YYYY-MM-DD strings):
-    1. Dash/through/to ranges -> [start_date, end_date] endpoints ONLY.
-    2. Comma/ampersand-separated dates -> every listed date individually.
-    3. Recurrence frequency ('daily', 'weekly', 'biweekly', 'monthly') -> up to `max_iterations`.
+1. Dash/through/to ranges -> [start_date, end_date] endpoints ONLY.
+2. Comma/ampersand-separated dates -> every listed date individually.
+3. Recurrence frequency ('daily', 'weekly', 'biweekly', 'monthly') -> up to `max_iterations`.
     """
     if raw_date_str is None or (not isinstance(raw_date_str, list) and pd.isna(raw_date_str)):
         return []

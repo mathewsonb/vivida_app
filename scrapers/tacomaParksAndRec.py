@@ -272,17 +272,17 @@ def fetch_via_tribe_api(
     return records
 
 
-def wait_for_waf_clearance(driver, timeout: int = 20) -> None:
-    """Polls until Cloudflare/WAF 'Just a moment' challenge resolves and page body renders."""
+def wait_for_waf_clearance(driver, timeout: int = 25) -> None:
+    """Polls until Cloudflare/WAF challenge resolves and Tribe calendar DOM renders."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         title = (driver.title or "").lower()
-        body_len = len(driver.page_source or "")
+        src = driver.page_source or ""
         if (
             "just a moment" not in title
             and "attention required" not in title
             and "checking your browser" not in title
-            and body_len > 4000
+            and ("tribe-events" in src or "/event/" in src or len(src) > 15000)
         ):
             return
         time.sleep(1.5)
@@ -423,7 +423,7 @@ def scraper() -> pd.DataFrame:
                 f"[TRIBE API] Unavailable ({api_err}); falling back to HTML scraping..."
             )
 
-        # 2. Secondary Path: HTTP HTML Listing + Concurrent Detail Fetch (with lazy browser fallback)
+        # 2. Secondary Path: HTTP HTML Listing + Concurrent Detail Fetch (with lazy headed browser fallback)
         main_html: Optional[str] = None
         try:
             resp = session.get(TARGET_URL, timeout=15)
@@ -440,11 +440,11 @@ def scraper() -> pd.DataFrame:
 
         if not main_html:
             driver = None
-            with virtual_display(size=(1920, 1080)) as disp:
+            with virtual_display(size=(1920, 1080)):
                 try:
-                    driver = create_stealth_driver(headless=(disp is None))
+                    driver = create_stealth_driver(headless=False)
                     driver.get(TARGET_URL)
-                    wait_for_waf_clearance(driver, timeout=20)
+                    wait_for_waf_clearance(driver, timeout=25)
                     time.sleep(2)
 
                     # Try same-origin Tribe REST API directly inside the WAF-cleared browser first!
@@ -624,9 +624,9 @@ def scraper() -> pd.DataFrame:
 
         if fallback_queue:
             driver = None
-            with virtual_display(size=(1920, 1080)) as disp:
+            with virtual_display(size=(1920, 1080)):
                 try:
-                    driver = create_stealth_driver(headless=(disp is None))
+                    driver = create_stealth_driver(headless=False)
                     for item in fallback_queue:
                         detail_url = item.get("external_url")
                         if detail_url:

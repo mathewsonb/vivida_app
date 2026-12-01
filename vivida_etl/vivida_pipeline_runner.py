@@ -7,13 +7,58 @@ import concurrent.futures
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+
+def _load_repo_dotenv() -> None:
+    """Loads .env and .env.local from the repository root without overriding existing env vars."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for env_file in (repo_root / ".env", repo_root / ".env.local"):
+        if env_file.is_file():
+            load_dotenv(env_file, override=False)
+
+
+def _normalize_ollama_host() -> str:
+    """
+    Normalizes OLLAMA_HOST before importing ollama so its module-level client singleton
+    never binds to an unreachable Docker/wildcard address on native Windows.
+    """
+    raw_host = (os.getenv("OLLAMA_HOST") or "").strip()
+    if not raw_host:
+        resolved = "http://127.0.0.1:11434"
+        os.environ["OLLAMA_HOST"] = resolved
+        return resolved
+
+    if "0.0.0.0" in raw_host:
+        resolved = raw_host.replace("0.0.0.0", "127.0.0.1")
+        os.environ["OLLAMA_HOST"] = resolved
+        return resolved
+
+    if os.name == "nt" and "host.docker.internal" in raw_host:
+        # On native Windows outside a container, host.docker.internal often fails to resolve
+        resolved = raw_host.replace("host.docker.internal", "127.0.0.1")
+        os.environ["OLLAMA_HOST"] = resolved
+        return resolved
+
+    return raw_host
+
+
+# Run env loading and host normalization BEFORE importing ollama so its singleton Client uses it
+_load_repo_dotenv()
+_ACTIVE_OLLAMA_HOST = _normalize_ollama_host()
 
 import numpy as np
 import ollama
@@ -39,10 +84,87 @@ logger = logging.getLogger("vivida_etl")
 LOCAL_TZ = ZoneInfo("America/Los_Angeles")
 
 # ==============================================================================
-# 1. PREPROCESSOR SCHEMA & LLM EXTRACTION (OLLAMA + GEMINI FALLBACK)
+# 1. PREPROCESSOR SCHEMA & LLM EXTRACTION (OLLAMA PRIMARY + OPT-IN GEMINI)
 # ==============================================================================
 OLLAMA_MODEL = "gemma3:4b"
-GEMINI_MODEL = os.getenv("GEMINI_ENRICHMENT_MODEL", "gemini-2.5-flash")
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"  # Current default Flash model
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+# Defaults to False so Windows and GitHub Codespaces do not burn Gemini API quota
+VIVIDA_USE_GEMINI_FALLBACK = _env_flag("VIVIDA_USE_GEMINI_FALLBACK", default=False)
+
+
+def _normalize_gemini_model_name(raw_name: Optional[str]) -> str:
+    """Strips optional 'models/' prefix and falls back to DEFAULT_GEMINI_MODEL."""
+    cleaned = (raw_name or "").strip().removeprefix("models/")
+    return cleaned or DEFAULT_GEMINI_MODEL
+
+
+GEMINI_MODEL = _normalize_gemini_model_name(
+    os.getenv("GEMINI_ENRICHMENT_MODEL", DEFAULT_GEMINI_MODEL)
+)
+
+
+def _get_ollama_client() -> ollama.Client:
+    """Returns an explicit ollama.Client bound to the normalized local/Codespace host."""
+    host = _normalize_ollama_host()
+    return ollama.Client(host=host)
+
+
+class _GeminiModelCircuitBreaker:
+    """
+    Thread-safe circuit breaker for non-retryable 404 / NOT_FOUND model errors.
+    Once tripped by a worker thread, remaining events in the batch skip Gemini calls
+    immediately and fall back to safe default metadata without log spam.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._disabled_reason: Optional[str] = None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._disabled_reason = None
+
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._disabled_reason is not None
+
+    @staticmethod
+    def _is_model_not_found(exc: Exception) -> bool:
+        msg = str(exc)
+        status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        return (
+            status == 404
+            or "404" in msg
+            or "NOT_FOUND" in msg
+            or "is no longer available" in msg
+        )
+
+    def handle_exception(self, exc: Exception, model_name: str) -> bool:
+        """Returns True if the error was a 404 model error and tripped the breaker."""
+        if not self._is_model_not_found(exc):
+            return False
+        with self._lock:
+            if self._disabled_reason is None:
+                self._disabled_reason = f"{model_name}: {exc}"
+                logger.error(
+                    "[GEMINI CIRCUIT OPEN] Model '%s' returned 404/NOT_FOUND; "
+                    "skipping Gemini for remaining events in this batch: %s",
+                    model_name,
+                    exc,
+                )
+        return True
+
+
+_GEMINI_CIRCUIT_BREAKER = _GeminiModelCircuitBreaker()
 
 CATEGORY_GENRE_MAP: Dict[str, List[str]] = {
     "Live Music & Concerts": [
@@ -181,47 +303,92 @@ def _get_gemini_api_key() -> Optional[str]:
 
 def _is_ollama_reachable() -> bool:
     try:
-        ollama.list()
+        _get_ollama_client().list()
         return True
     except Exception:
         return False
 
 
+def _resolve_ollama_binary() -> Optional[str]:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidate = os.path.join(local_app, "Programs", "Ollama", "ollama.exe")
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def ensure_ollama_available(model_name: str = OLLAMA_MODEL) -> None:
-    """Verifies Ollama daemon is reachable (auto-starting 'ollama serve' if offline) and model is pulled."""
+    """Verifies Ollama daemon is reachable (auto-starting 'ollama serve' across Windows/Linux if offline) and model is pulled."""
+    client = _get_ollama_client()
     try:
-        listing = ollama.list()
+        listing = client.list()
     except Exception as initial_err:
-        ollama_bin = shutil.which("ollama")
+        # On Windows, if a custom OLLAMA_HOST failed, probe standard 127.0.0.1:11434 before spawning
+        if os.name == "nt" and os.getenv("OLLAMA_HOST") != "http://127.0.0.1:11434":
+            try:
+                os.environ["OLLAMA_HOST"] = "http://127.0.0.1:11434"
+                client = ollama.Client(host="http://127.0.0.1:11434")
+                listing = client.list()
+                logger.info("Connected to existing Ollama daemon at http://127.0.0.1:11434.")
+            except Exception:
+                listing = None
+        else:
+            listing = None
+
+    if listing is None:
+        ollama_bin = _resolve_ollama_binary()
         if not ollama_bin:
             raise RuntimeError(
-                f"Ollama daemon is unreachable ({initial_err}) and 'ollama' binary was not found on PATH."
-            ) from initial_err
+                f"Ollama daemon is unreachable on {os.getenv('OLLAMA_HOST')} and 'ollama' binary was not found on PATH."
+            )
 
         logger.info(
-            "Ollama daemon is offline; auto-starting 'ollama serve' in background..."
+            f"Ollama daemon is offline on {os.getenv('OLLAMA_HOST')}; auto-starting 'ollama serve' in background..."
         )
-        subprocess.Popen(
-            [ollama_bin, "serve"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
 
-        listing = None
-        for _ in range(15):
+        proc = subprocess.Popen([ollama_bin, "serve"], **popen_kwargs)
+
+        for _ in range(25):
             time.sleep(1.0)
             try:
-                listing = ollama.list()
+                client = _get_ollama_client()
+                listing = client.list()
                 logger.info("Ollama daemon started and is now reachable.")
                 break
             except Exception:
+                # If 'ollama serve' exited early (e.g., port 11434 already bound), probe 127.0.0.1 immediately
+                if proc.poll() is not None and os.name == "nt":
+                    try:
+                        os.environ["OLLAMA_HOST"] = "http://127.0.0.1:11434"
+                        client = ollama.Client(host="http://127.0.0.1:11434")
+                        listing = client.list()
+                        logger.info(
+                            "Connected to running Ollama daemon at http://127.0.0.1:11434."
+                        )
+                        break
+                    except Exception:
+                        break
                 continue
 
         if listing is None:
             raise RuntimeError(
-                "Ollama daemon failed to become reachable within 15s after auto-starting 'ollama serve'."
-            ) from initial_err
+                f"Ollama daemon failed to become reachable on {os.getenv('OLLAMA_HOST')} within 25s."
+            )
 
     models = getattr(listing, "models", None) or (
         listing.get("models", []) if isinstance(listing, dict) else []
@@ -264,7 +431,8 @@ def clean_scraped_description_ollama(raw_text: str) -> dict:
     truncated_text = raw_text.strip()[:1800]
 
     try:
-        response = ollama.chat(
+        client = _get_ollama_client()
+        response = client.chat(
             model=OLLAMA_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_INSTRUCTION},
@@ -300,6 +468,11 @@ def clean_scraped_description_gemini(
     if not raw_text or not raw_text.strip():
         return fallback
 
+    # Short-circuit immediately if a prior 404 / NOT_FOUND tripped the breaker for this batch
+    if _GEMINI_CIRCUIT_BREAKER.is_open():
+        return fallback
+
+    resolved_model = _normalize_gemini_model_name(model_name)
     truncated_text = raw_text.strip()[:1800]
 
     try:
@@ -312,7 +485,7 @@ def clean_scraped_description_gemini(
     try:
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model=model_name,
+            model=resolved_model,
             contents=f"Extract structured event metadata:\n\n{truncated_text}",
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
@@ -326,6 +499,9 @@ def clean_scraped_description_gemini(
         validated_data = CleanedEventDescription.model_validate_json(raw_json)
         return validated_data.model_dump()
     except Exception as e:
+        # Trip the 404 circuit breaker on model-not-found errors so remaining workers skip fast
+        if _GEMINI_CIRCUIT_BREAKER.handle_exception(e, resolved_model):
+            return fallback
         logger.warning(f"[Gemini Cleaning Error]: {e}")
         return fallback
 
@@ -337,24 +513,31 @@ def clean_scraped_description(raw_text: str) -> dict:
 
 def process_event_batch(df: pd.DataFrame, max_workers: int = 2) -> pd.DataFrame:
     """
-    Processes event metadata using local Ollama when available, falling back to
-    the Gemini API when Ollama is unreachable/uninstalled and a Gemini API key is set.
+    Processes event metadata using local/Codespace Ollama by default.
+    Only falls back to Gemini API when VIVIDA_USE_GEMINI_FALLBACK is explicitly enabled,
+    Ollama is unreachable, and a Gemini API key is configured.
     """
     if df.empty:
         return df
 
+    _GEMINI_CIRCUIT_BREAKER.reset()
+    allow_gemini = _env_flag("VIVIDA_USE_GEMINI_FALLBACK", default=VIVIDA_USE_GEMINI_FALLBACK)
+    active_gemini_model = _normalize_gemini_model_name(
+        os.getenv("GEMINI_ENRICHMENT_MODEL", GEMINI_MODEL)
+    )
     gemini_key = _get_gemini_api_key()
     use_gemini = False
 
-    if _is_ollama_reachable():
-        ensure_ollama_available(OLLAMA_MODEL)
-    elif gemini_key:
+    if allow_gemini and not _is_ollama_reachable() and gemini_key:
         logger.info(
-            f"Ollama daemon is unreachable; using Gemini API fallback ({GEMINI_MODEL}) for metadata extraction."
+            f"VIVIDA_USE_GEMINI_FALLBACK enabled and Ollama unreachable; using Gemini API ({active_gemini_model})."
         )
         use_gemini = True
     else:
-        # Attempt ensure_ollama_available so normal error/startup behavior is preserved when no Gemini key exists
+        if not allow_gemini and not _is_ollama_reachable():
+            logger.info(
+                "Gemini fallback is disabled (VIVIDA_USE_GEMINI_FALLBACK=false); ensuring local/Codespace Ollama is ready."
+            )
         ensure_ollama_available(OLLAMA_MODEL)
 
     raw_texts = []
@@ -365,7 +548,11 @@ def process_event_batch(df: pd.DataFrame, max_workers: int = 2) -> pd.DataFrame:
         prefix = f"Event: {title} | Venue: {venue}\n" if title else ""
         raw_texts.append(f"{prefix}{body}".strip())
 
-    backend_label = f"Gemini ({GEMINI_MODEL})" if use_gemini else f"Ollama ({OLLAMA_MODEL})"
+    backend_label = (
+        f"Gemini ({active_gemini_model})"
+        if use_gemini
+        else f"Ollama ({OLLAMA_MODEL} @ {os.getenv('OLLAMA_HOST')})"
+    )
     logger.info(
         f"Executing {backend_label} metadata extraction across {len(raw_texts)} new events (workers={max_workers})..."
     )
@@ -375,7 +562,7 @@ def process_event_batch(df: pd.DataFrame, max_workers: int = 2) -> pd.DataFrame:
             results = list(
                 executor.map(
                     lambda text: clean_scraped_description_gemini(
-                        text, api_key=gemini_key, model_name=GEMINI_MODEL
+                        text, api_key=gemini_key, model_name=active_gemini_model
                     ),
                     raw_texts,
                 )
@@ -542,6 +729,8 @@ def batch_mood_classifier(df: pd.DataFrame, batch_size: int = 8) -> pd.DataFrame
 
 class VividaIngestionPipeline:
     def __init__(self, table_name: str = "events"):
+        _load_repo_dotenv()
+        _normalize_ollama_host()
         self.table_name = table_name
         self.supabase_url = os.getenv("VITE_SUPABASE_URL") or os.getenv("SUPABASE_URL")
         self.supabase_key = (

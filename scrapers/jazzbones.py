@@ -1,7 +1,7 @@
 """
 jazzbones.py
 Autonomous Scraper for Jazzbones (Tacoma, WA).
-Handles VenuePilot SPA calendar (including iframe-embedded VenuePilot widgets),
+Handles VenuePilot SPA calendar (including iframe & Shadow DOM VenuePilot widgets),
 alternate calendar routes (/events, /calendar), JSON-LD fallback,
 and centralized parse_event_dates normalization.
 """
@@ -73,147 +73,6 @@ def extract_css_bg_image(style_attr: Optional[str]) -> Optional[str]:
     return None
 
 
-def extract_venuepilot_network_events(driver) -> List[Dict[str, Any]]:
-    """
-    Inspects Chrome performance logs for VenuePilot GraphQL/API event payloads
-    (works even when VenuePilot runs inside a cross-origin iframe).
-    """
-    records: List[Dict[str, Any]] = []
-    try:
-        logs = driver.get_log("performance")
-    except Exception:
-        return []
-
-    seen_ids = set()
-    for entry in logs:
-        try:
-            msg = json.loads(entry["message"])["message"]
-            if msg.get("method") != "Network.responseReceived":
-                continue
-            resp = msg.get("params", {}).get("response", {})
-            url = resp.get("url", "")
-            mime = resp.get("mimeType", "")
-            if (
-                "json" not in mime
-                and "venuepilot" not in url.lower()
-                and "graphql" not in url.lower()
-            ):
-                continue
-
-            req_id = msg["params"]["requestId"]
-            body_obj = driver.execute_cdp_cmd(
-                "Network.getResponseBody", {"requestId": req_id}
-            )
-            body_text = body_obj.get("body", "")
-            if not body_text or (
-                "events" not in body_text and "publicEvents" not in body_text
-            ):
-                continue
-
-            payload = json.loads(body_text)
-            candidates: List[Any] = []
-
-            def walk(node: Any):
-                if isinstance(node, dict):
-                    for k, v in node.items():
-                        if k in ("events", "publicEvents", "items") and isinstance(
-                            v, list
-                        ):
-                            candidates.extend(v)
-                        else:
-                            walk(v)
-                elif isinstance(node, list):
-                    for item in node:
-                        walk(item)
-
-            walk(payload)
-
-            for ev in candidates:
-                if not isinstance(ev, dict):
-                    continue
-                title = normalize_ws(str(ev.get("name") or ev.get("title") or ""))
-                raw_date = str(
-                    ev.get("date")
-                    or ev.get("startDate")
-                    or ev.get("start_time")
-                    or ""
-                )
-                if not title or not raw_date:
-                    continue
-
-                dates = parse_event_dates(
-                    raw_date[:10]
-                    if re.match(r"^\d{4}-\d{2}-\d{2}", raw_date)
-                    else raw_date
-                )
-                if not dates:
-                    continue
-
-                ev_id = str(ev.get("id") or f"{title}:{dates[0]}")
-                if ev_id in seen_ids:
-                    continue
-                seen_ids.add(ev_id)
-
-                raw_desc = str(
-                    ev.get("description")
-                    or ev.get("announce")
-                    or ev.get("details")
-                    or ""
-                )
-                clean_desc = ""
-                if raw_desc:
-                    desc_soup = BeautifulSoup(
-                        clean_html_source(raw_desc), "html.parser"
-                    )
-                    clean_desc = normalize_ws(
-                        fetch_event_text(desc_soup)
-                        or desc_soup.get_text(" ", strip=True)
-                    )
-
-                ev_slug = ev.get("id")
-                detail_url = resolve_url(ev.get("url")) or (
-                    f"{BASE_URL}/#/events/{ev_slug}" if ev_slug else TARGET_URLS[0]
-                )
-                ticket_url = (
-                    resolve_url(
-                        ev.get("ticketsUrl")
-                        or ev.get("ticketUrl")
-                        or ev.get("ticket_link")
-                    )
-                    or detail_url
-                )
-                image_url = resolve_url(
-                    ev.get("coverImage")
-                    or ev.get("image")
-                    or ev.get("imageUrl")
-                    or (
-                        ev.get("images", [{}])[0].get("url")
-                        if isinstance(ev.get("images"), list)
-                        and ev.get("images")
-                        and isinstance(ev["images"][0], dict)
-                        else None
-                    )
-                )
-
-                records.append(
-                    {
-                        "venue_name": DEFAULT_VENUE,
-                        "address": DEFAULT_ADDRESS,
-                        "title": title,
-                        "start_time": dates,
-                        "description": clean_desc[:250] if clean_desc else title,
-                        "big_desc": clean_desc or title,
-                        "external_url": detail_url,
-                        "image_url": image_url,
-                        "ticket_link": ticket_url,
-                    }
-                )
-        except Exception:
-            continue
-
-    return records
-
-
 def extract_jsonld_events(soup: BeautifulSoup) -> List[Dict[str, Any]]:
     """Fallback extractor for schema.org MusicEvent / Event JSON-LD blocks."""
     records: List[Dict[str, Any]] = []
@@ -271,21 +130,23 @@ def extract_jsonld_events(soup: BeautifulSoup) -> List[Dict[str, Any]]:
 
 
 def parse_vp_cards_from_html(html: str) -> List[Dict[str, Any]]:
-    """Extracts VenuePilot event cards from a document or iframe HTML."""
+    """Extracts VenuePilot event cards from a document, Shadow DOM, or iframe HTML."""
     soup = BeautifulSoup(clean_html_source(html), "html.parser")
     target_section = soup.find("div", class_="vp-events-container") or soup
     for element in target_section(["script", "style"]):
         element.decompose()
 
     event_items = target_section.find_all(
-        "div", class_=re.compile(r"vp-event-card", re.I)
+        ["div", "article", "li", "a"], class_=re.compile(r"vp-event-card", re.I)
     )
     if not event_items:
         return []
 
     staged_items: List[Dict[str, Any]] = []
     for event in event_items:
-        title_div = event.find("div", class_=re.compile(r"vp-event-name", re.I))
+        title_div = event.find(
+            ["div", "h2", "h3", "h4", "span"], class_=re.compile(r"vp-event-name", re.I)
+        )
         title = (
             normalize_ws(title_div.get_text(" ", strip=True)) if title_div else ""
         )
@@ -293,19 +154,26 @@ def parse_vp_cards_from_html(html: str) -> List[Dict[str, Any]]:
             continue
 
         start_time_list: List[str] = []
-        date_span = event.find("span", class_=re.compile(r"vp-date", re.I))
+        date_span = event.find(
+            ["span", "div", "time"], class_=re.compile(r"vp-date", re.I)
+        )
         if date_span:
             start_time_list = parse_event_dates(
                 normalize_ws(date_span.get_text(" ", strip=True))
             )
 
-        desc_div = event.find("div", class_=re.compile(r"vp-details", re.I))
+        desc_div = event.find(
+            ["div", "p", "span"], class_=re.compile(r"vp-details", re.I)
+        )
         card_desc = (
             normalize_ws(desc_div.get_text(" ", strip=True)) if desc_div else None
         )
 
-        link_anchor = event.find(
-            "a", class_=re.compile(r"vp-event-link", re.I), href=True
+        link_anchor = (
+            event
+            if event.name == "a" and event.get("href")
+            else event.find("a", class_=re.compile(r"vp-event-link", re.I), href=True)
+            or event.find("a", href=True)
         )
         detail_url = (
             resolve_url(link_anchor["href"]) if link_anchor else TARGET_URLS[0]
@@ -347,12 +215,43 @@ def parse_vp_cards_from_html(html: str) -> List[Dict[str, Any]]:
     return staged_items
 
 
+def collect_shadow_html_chunks(driver) -> List[str]:
+    """Collects innerHTML from any open Shadow DOM hosts (used by VenuePilot web components)."""
+    try:
+        return driver.execute_script(
+            """
+            const out = [];
+            const walk = (root) => {
+              if (!root) return;
+              for (const el of root.querySelectorAll('*')) {
+                if (el.shadowRoot) {
+                  out.push(el.shadowRoot.innerHTML);
+                  walk(el.shadowRoot);
+                }
+              }
+            };
+            walk(document);
+            return out;
+            """
+        ) or []
+    except Exception:
+        return []
+
+
 def collect_dom_events_across_frames(driver) -> List[Dict[str, Any]]:
-    """Checks top-level DOM, any embedded iframes (e.g. VenuePilot iframe), and JSON-LD."""
+    """Checks top-level DOM, open Shadow DOM roots, embedded iframes, and JSON-LD."""
     top_html = driver.page_source
     items = parse_vp_cards_from_html(top_html)
     if items:
         return items
+
+    for idx, shadow_html in enumerate(collect_shadow_html_chunks(driver)):
+        shadow_items = parse_vp_cards_from_html(shadow_html)
+        if shadow_items:
+            logger.info(
+                f"[SHADOW DOM MATCH] Extracted {len(shadow_items)} VenuePilot cards from shadow root #{idx}."
+            )
+            return shadow_items
 
     from selenium.webdriver.common.by import By
 
@@ -363,6 +262,11 @@ def collect_dom_events_across_frames(driver) -> List[Dict[str, Any]]:
             driver.switch_to.frame(frame)
             time.sleep(1.5)
             frame_items = parse_vp_cards_from_html(driver.page_source)
+            if not frame_items:
+                for shadow_html in collect_shadow_html_chunks(driver):
+                    frame_items = parse_vp_cards_from_html(shadow_html)
+                    if frame_items:
+                        break
             driver.switch_to.default_content()
             if frame_items:
                 logger.info(
@@ -416,7 +320,7 @@ def consolidate_records(records: List[Dict[str, Any]]) -> pd.DataFrame:
 
 
 def scraper() -> pd.DataFrame:
-    """Scrapes Jazzbones events across SPA routes, iframes, network payloads, and JSON-LD."""
+    """Scrapes Jazzbones events across SPA routes, Shadow DOM, iframes, and JSON-LD."""
     logger.info(f"[START] Scraping Jazzbones: {TARGET_URLS[0]}")
 
     driver = None
@@ -426,14 +330,14 @@ def scraper() -> pd.DataFrame:
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.support.ui import WebDriverWait
 
-        with virtual_display(size=(1920, 1080)) as disp:
-            driver = create_stealth_driver(headless=(disp is None))
+        with virtual_display(size=(1920, 1080)):
+            driver = create_stealth_driver(headless=False)
 
             for url in TARGET_URLS:
                 logger.info(f"[SELENIUM NAV] Rendering calendar route: {url}")
                 driver.get(url)
                 try:
-                    WebDriverWait(driver, 10).until(
+                    WebDriverWait(driver, 12).until(
                         EC.presence_of_element_located(
                             (
                                 By.CSS_SELECTOR,
@@ -443,16 +347,7 @@ def scraper() -> pd.DataFrame:
                     )
                 except Exception:
                     pass
-                time.sleep(2.5)
-
-                api_records = extract_venuepilot_network_events(driver)
-                if api_records:
-                    df_api = consolidate_records(api_records)
-                    if not df_api.empty:
-                        logger.info(
-                            f"[VENUEPILOT API] Extracted {len(df_api)} consolidated events from network payload."
-                        )
-                        return df_api
+                time.sleep(3)
 
                 dom_records = collect_dom_events_across_frames(driver)
                 if dom_records:

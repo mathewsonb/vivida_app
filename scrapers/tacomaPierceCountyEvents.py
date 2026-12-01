@@ -44,7 +44,7 @@ logger = logging.getLogger("scrape_tacoma_pierce_county")
 BASE_URL = "https://www.visitpiercecounty.com"
 EVENTS_INDEX_URL = f"{BASE_URL}/events/"
 FALLBACK_API_KEY = (
-    os.getenv("SIMPLEVIEW_API_KEY") or "8fc7af8cca14631dcf4dd6e30d58f7a9"
+    os.getenv("SIMPLEVIEW_API_KEY") or "3daeec5d9702a77b433b7d52c3afee0c"
 ).strip()
 DEFAULT_VENUE = "Tacoma / Pierce County"
 DEFAULT_ADDRESS = "Tacoma, WA"

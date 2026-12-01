@@ -1,8 +1,9 @@
 """
 doylesPublicHouse.py
 Autonomous Scraper for Doyle's Public House (Tacoma, WA).
-Uses HTTP-first / JSON-LD / Popmenu extraction with lazy cross-platform browser hydration fallback,
-concurrent HTTP detail enrichment (workers=8), and centralized parse_event_dates normalization.
+Uses HTTP-first / JSON-LD / Popmenu extraction with lazy cross-platform browser hydration fallback
+(including embedded Popmenu iframes), concurrent HTTP detail enrichment (workers=8),
+and centralized parse_event_dates normalization.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -143,14 +144,15 @@ def extract_jsonld_events(soup: BeautifulSoup) -> List[Dict[str, Any]]:
 
 def extract_popmenu_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
     """Extracts Popmenu event cards from rendered or static HTML."""
-    for element in soup(["script", "style"]):
+    work_soup = BeautifulSoup(str(soup), "html.parser")
+    for element in work_soup(["script", "style"]):
         element.decompose()
 
-    event_items = soup.find_all(
-        "div", class_=re.compile(r"pm-calendar-event-card-wrapper", re.I)
+    event_items = work_soup.find_all(
+        "div", class_=re.compile(r"pm-calendar-event-card-wrapper|pm-event-card|event-card", re.I)
     )
     if not event_items:
-        anchors = soup.find_all("a", href=re.compile(r"/events/[^/?#]+", re.I))
+        anchors = work_soup.find_all("a", href=re.compile(r"/events/[^/?#]+", re.I))
         seen_parents = set()
         for a in anchors:
             parent = a.find_parent(["div", "article", "li"]) or a
@@ -222,6 +224,15 @@ def extract_popmenu_cards(soup: BeautifulSoup) -> List[Dict[str, Any]]:
             }
         )
     return records
+
+
+def extract_events_from_soup(soup: BeautifulSoup) -> List[Dict[str, Any]]:
+    jsonld_items = extract_jsonld_events(soup)
+    dom_items = extract_popmenu_cards(soup)
+    dated_dom = [it for it in dom_items if it.get("start_time")]
+    if len(jsonld_items) >= len(dated_dom) and jsonld_items:
+        return jsonld_items
+    return dom_items if dom_items else jsonld_items
 
 
 def enrich_detail_via_http(
@@ -315,100 +326,121 @@ def scraper() -> pd.DataFrame:
     session = build_http_session(pool_size=10)
     staged_items: List[Dict[str, Any]] = []
 
-    # 1. HTTP-first fetch
     try:
-        resp = session.get(TARGET_URL, timeout=15)
-        resp.raise_for_status()
-        soup_http = BeautifulSoup(clean_html_source(resp.text), "html.parser")
-        jsonld_items = extract_jsonld_events(soup_http)
-        dom_items = extract_popmenu_cards(soup_http)
-        staged_items = jsonld_items if len(jsonld_items) >= len(dom_items) else dom_items
-        if staged_items:
-            logger.info(
-                f"[HTTP FAST-PATH] Extracted {len(staged_items)} Doyle's event items via HTTP."
-            )
-    except Exception as http_err:
-        logger.warning(
-            f"[HTTP LISTING] Failed ({http_err}); falling back to browser hydration..."
-        )
-
-    # 2. Cross-platform browser hydration fallback for JS-rendered Popmenu widgets
-    if not staged_items:
-        driver = None
+        # 1. HTTP-first fetch
         try:
-            from selenium.webdriver.common.by import By
-            from selenium.webdriver.support import expected_conditions as EC
-            from selenium.webdriver.support.ui import WebDriverWait
+            resp = session.get(TARGET_URL, timeout=15)
+            resp.raise_for_status()
+            soup_http = BeautifulSoup(clean_html_source(resp.text), "html.parser")
+            staged_items = extract_events_from_soup(soup_http)
+            if staged_items:
+                logger.info(
+                    f"[HTTP FAST-PATH] Extracted {len(staged_items)} Doyle's event items via HTTP."
+                )
+        except Exception as http_err:
+            logger.warning(
+                f"[HTTP LISTING] Failed ({http_err}); falling back to browser hydration..."
+            )
 
-            with virtual_display(size=(1920, 1080)) as disp:
-                driver = create_stealth_driver(headless=(disp is None))
-                driver.get(TARGET_URL)
-                try:
-                    WebDriverWait(driver, 10).until(
-                        EC.presence_of_element_located(
-                            (
-                                By.CSS_SELECTOR,
-                                ".pm-calendar-event-card-wrapper, a[href*='/events/']",
+        # 2. Cross-platform headed browser hydration fallback (including iframes)
+        if not staged_items:
+            driver = None
+            try:
+                from selenium.webdriver.common.by import By
+                from selenium.webdriver.support import expected_conditions as EC
+                from selenium.webdriver.support.ui import WebDriverWait
+
+                with virtual_display(size=(1920, 1080)):
+                    driver = create_stealth_driver(headless=False)
+                    driver.get(TARGET_URL)
+                    try:
+                        WebDriverWait(driver, 12).until(
+                            EC.presence_of_element_located(
+                                (
+                                    By.CSS_SELECTOR,
+                                    ".pm-calendar-event-card-wrapper, a[href*='/events/'], iframe",
+                                )
                             )
                         )
+                    except Exception:
+                        pass
+                    time.sleep(3)
+                    driver.execute_script(
+                        "window.scrollTo(0, document.body.scrollHeight / 2);"
                     )
-                except Exception:
-                    pass
-                time.sleep(2.5)
-                driver.execute_script(
-                    "window.scrollTo(0, document.body.scrollHeight / 2);"
-                )
-                time.sleep(1.5)
-                driver.execute_script(
-                    "window.scrollTo(0, document.body.scrollHeight);"
-                )
-                time.sleep(1.5)
+                    time.sleep(1.5)
+                    driver.execute_script(
+                        "window.scrollTo(0, document.body.scrollHeight);"
+                    )
+                    time.sleep(1.5)
 
-                soup_browser = BeautifulSoup(
-                    clean_html_source(driver.page_source), "html.parser"
-                )
-                jsonld_items = extract_jsonld_events(soup_browser)
-                dom_items = extract_popmenu_cards(soup_browser)
-                staged_items = (
-                    jsonld_items if len(jsonld_items) >= len(dom_items) else dom_items
-                )
-                logger.info(
-                    f"[CHROME HYDRATION] Extracted {len(staged_items)} Doyle's event items."
-                )
-        except Exception as e:
-            logger.error(f"[FATAL ERROR] Chrome hydration failed: {e}", exc_info=True)
-        finally:
-            if driver:
-                try:
-                    driver.quit()
-                except Exception:
-                    pass
+                    soup_browser = BeautifulSoup(
+                        clean_html_source(driver.page_source), "html.parser"
+                    )
+                    staged_items = extract_events_from_soup(soup_browser)
 
-    if not staged_items:
-        logger.warning("[PARSER WARNING] No Doyle's Public House events found.")
-        return pd.DataFrame()
+                    if not staged_items:
+                        iframes = driver.find_elements(By.TAG_NAME, "iframe")
+                        for idx, frame in enumerate(iframes):
+                            try:
+                                driver.switch_to.frame(frame)
+                                time.sleep(1.5)
+                                frame_soup = BeautifulSoup(
+                                    clean_html_source(driver.page_source), "html.parser"
+                                )
+                                frame_items = extract_events_from_soup(frame_soup)
+                                driver.switch_to.default_content()
+                                if frame_items:
+                                    logger.info(
+                                        f"[IFRAME MATCH] Extracted {len(frame_items)} Doyle's events from iframe #{idx}."
+                                    )
+                                    staged_items = frame_items
+                                    break
+                            except Exception:
+                                try:
+                                    driver.switch_to.default_content()
+                                except Exception:
+                                    pass
 
-    # 3. Concurrent HTTP detail enrichment for unique detail URLs
-    unique_urls = {
-        it["external_url"]
-        for it in staged_items
-        if it.get("external_url") and it["external_url"].rstrip("/") != TARGET_URL.rstrip("/")
-    }
-    if unique_urls:
-        logger.info(
-            f"Batch-fetching {len(unique_urls)} unique Doyle's detail pages via HTTP (workers=8)..."
-        )
-        enriched: List[Dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = [
-                executor.submit(enrich_detail_via_http, session, item)
-                for item in staged_items
-            ]
-            for fut in as_completed(futures):
-                enriched.append(fut.result())
-        staged_items = enriched
+                    logger.info(
+                        f"[CHROME HYDRATION] Extracted {len(staged_items)} Doyle's event items."
+                    )
+            except Exception as e:
+                logger.error(f"[FATAL ERROR] Chrome hydration failed: {e}", exc_info=True)
+            finally:
+                if driver:
+                    try:
+                        driver.quit()
+                    except Exception:
+                        pass
 
-    return consolidate_records(staged_items)
+        if not staged_items:
+            logger.warning("[PARSER WARNING] No Doyle's Public House events found.")
+            return pd.DataFrame()
+
+        # 3. Concurrent HTTP detail enrichment for unique detail URLs
+        unique_urls = {
+            it["external_url"]
+            for it in staged_items
+            if it.get("external_url") and it["external_url"].rstrip("/") != TARGET_URL.rstrip("/")
+        }
+        if unique_urls:
+            logger.info(
+                f"Batch-fetching {len(unique_urls)} unique Doyle's detail pages via HTTP (workers=8)..."
+            )
+            enriched: List[Dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                futures = [
+                    executor.submit(enrich_detail_via_http, session, item)
+                    for item in staged_items
+                ]
+                for fut in as_completed(futures):
+                    enriched.append(fut.result())
+            staged_items = enriched
+
+        return consolidate_records(staged_items)
+    finally:
+        session.close()
 
 
 if __name__ == "__main__":
