@@ -1,0 +1,2 @@
+-- Update the list of scrapers based on the failed codespace runs
+"scrapers/doylesPublicHouse.py","scrapers/jazzbones.py","scrapers/tacomaParksAndRec.py" | ForEach-Object { Write-Host "=== Running $_ ==="; python $_ }
