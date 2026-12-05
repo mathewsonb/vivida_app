@@ -1,4 +1,36 @@
 ==============================================================================
+VIVIDA DAILY ETL SUMMARY | 2026-12-05 11:19:15 PST
+Tasks Run: 23 | Healthy: 19 | Needs Attention: 4
+------------------------------------------------------------------------------
+ACTION NEEDED:
+  [0 EVENTS] Doyle's Pub (scrapers.doylesPublicHouse) -> Returned 0 events (check selectors/API)
+  [0 EVENTS] Jazzbones (scrapers.jazzbones) -> Returned 0 events (check selectors/API)
+  [0 EVENTS] Metro Parks Tacoma (scrapers.tacomaParksAndRec) -> Returned 0 events (check selectors/API)
+  [0 EVENTS] Visit Tacoma / Pierce County (scrapers.tacomaPierceCountyEvents) -> Returned 0 events (check selectors/API)
+------------------------------------------------------------------------------
+HEALTHY MODULES:
+  [OK] Emerald Queen Casino (scrapers.emeraldQueenCasino) -> 7 events synced
+  [OK] Cider & Cedar (scrapers.ciderAndCedar) -> 8 events synced
+  [OK] City of University Place (scrapers.cityOfUniversityPlace) -> 1 events synced
+  [OK] Federal Way PAEC (scrapers.federalWayPerformingArtsCenter) -> 33 events synced
+  [OK] Gig Harbor Events (scrapers.gigHarbor) -> 4 events synced
+  [OK] McMenamins Elks Temple (scrapers.mcmenaminsElksTemple) -> 62 events synced
+  [OK] New Frontier Lounge (scrapers.newFrontierLounge) -> 22 events synced
+  [OK] Odd Otter Brewing (scrapers.oddOtterBrewing) -> 24 events synced
+  [OK] Point Defiance Zoo & Aquarium (scrapers.pointDefianceZoo) -> 17 events synced
+  [OK] The Proctor District (scrapers.proctorDistrict) -> 47 events synced
+  [OK] Puyallup Fairgrounds (scrapers.puyallupFairgrounds) -> 9 events synced
+  [OK] Tacoma Art Museum (scrapers.tacomaArtMuseum) -> 17 events synced
+  [OK] Tacoma Arts Live (scrapers.tacomaArtsLive) -> 17 events synced
+  [OK] Tacoma Arts Monthly (scrapers.tacomaArtsMonth) -> 155 events synced
+  [OK] Tacoma Comedy Club (scrapers.tacomaComedyClub) -> 93 events synced
+  [OK] Tacoma Dome (scrapers.tacomaDome) -> 12 events synced
+  [OK] Tacoma City Theaters (scrapers.tacomaTheaters) -> 29 events synced
+  [OK] The Spar Tavern (scrapers.theSparTavern) -> 11 events synced
+  [OK] The Valley Tacoma (scrapers.theValley) -> 6 events synced
+==============================================================================
+
+==============================================================================
 VIVIDA DAILY ETL SUMMARY | 2026-12-04 11:45:23 PST
 Tasks Run: 23 | Healthy: 19 | Needs Attention: 4
 ------------------------------------------------------------------------------
