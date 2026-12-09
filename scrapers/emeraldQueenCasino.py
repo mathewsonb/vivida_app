@@ -37,7 +37,7 @@ logger = logging.getLogger("scrape_eqc")
 
 LOCAL_TZ = ZoneInfo("America/Los_Angeles")
 BASE_URL = "https://emeraldqueen.com"
-TICKETS_URL = "https://emeraldqueen.com/entertainment"
+TICKETS_URL = "https://emeraldqueen.com/tickets"
 DEFAULT_VENUE = "Emerald Queen Casino Event Center"
 DEFAULT_ADDRESS = "2920 E R St, Tacoma, WA 98404"
 FIFE_VENUE = "Emerald Queen Casino Fife"
